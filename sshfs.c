@@ -138,7 +138,8 @@
 
 /* Asynchronous readdir parameters */
 #define READDIR_START 2
-#define READDIR_MAX 32
+#define READDIR_MAX 128
+#define READDIR_MAX_LIMIT 1024
 
 #define MAX_PASSWORD 1024
 
@@ -224,6 +225,9 @@ struct conn {
 	int req_count;
 	int dir_count;
 	int file_count;
+	unsigned reconnect_failures;
+	uint64_t reconnect_next_try_ms;
+	uint64_t reconnect_fast_retry_until_ms;
 };
 
 struct buffer {
@@ -361,6 +365,10 @@ struct sshfs {
 	int sync_write;
 	int sync_read;
 	int sync_readdir;
+	unsigned readdir_start;
+	unsigned readdir_max;
+	unsigned readdir_ramp_step;
+	int readdir_ramp_mode;
 	int direct_io;
 	int debug;
 	int foreground;
@@ -391,7 +399,7 @@ struct sshfs {
 	unsigned outstanding_len;
 	unsigned max_outstanding_len;
 	pthread_cond_t outstanding_cond;
-	int password_stdin;
+	int password_stdin, password_stdout;
 	char *password;
 	int ext_posix_rename;
 	int ext_statvfs;
@@ -515,6 +523,12 @@ static struct fuse_opt sshfs_opts[] = {
 	SSHFS_OPT("sshfs_sync",        sync_write, 1),
 	SSHFS_OPT("no_readahead",      sync_read, 1),
 	SSHFS_OPT("sync_readdir",      sync_readdir, 1),
+	SSHFS_OPT("readdir_start=%u",  readdir_start, 0),
+	SSHFS_OPT("readdir_max=%u",    readdir_max, 0),
+	SSHFS_OPT("readdir_ramp_step=%u", readdir_ramp_step, 0),
+	SSHFS_OPT("readdir_ramp=linear",   readdir_ramp_mode, 0),
+	SSHFS_OPT("readdir_ramp=doubling", readdir_ramp_mode, 1),
+	SSHFS_OPT("readdir_ramp=fixed",    readdir_ramp_mode, 2),
 	SSHFS_OPT("sshfs_debug",       debug, 1),
 	SSHFS_OPT("reconnect",         reconnect, 1),
 	SSHFS_OPT("transform_symlinks", transform_symlinks, 1),
@@ -523,6 +537,7 @@ static struct fuse_opt sshfs_opts[] = {
 	SSHFS_OPT("follow_symlinks",   follow_symlinks, 1),
 	SSHFS_OPT("no_check_root",     no_check_root, 1),
 	SSHFS_OPT("password_stdin",    password_stdin, 1),
+	SSHFS_OPT("password_stdout",   password_stdout, 1),
 	SSHFS_OPT("delay_connect",     delay_connect, 1),
 	SSHFS_OPT("slave",             passive, 1),
 	SSHFS_OPT("passive",           passive, 1),
@@ -1788,6 +1803,14 @@ static int sftp_init(struct conn *conn)
 
 out:
 	buf_free(&buf);
+
+	if (sshfs.password_stdout)
+	{
+		puts(0 == res ? "OK" : "KO");
+		/* Keep fd 1 open: a reconnect PTY must not reuse it. */
+		stdout = freopen("/dev/null", "w", stdout);
+	}
+
 	return res;
 }
 
@@ -1804,6 +1827,61 @@ static int sftp_error_to_errno(uint32_t error)
 	case SSH_FX_OP_UNSUPPORTED:    return EOPNOTSUPP;
 	default:                       return EIO;
 	}
+}
+
+static const char *sftp_status_name(uint32_t error)
+{
+	switch (error) {
+	case SSH_FX_OK:                return "OK";
+	case SSH_FX_EOF:               return "EOF";
+	case SSH_FX_NO_SUCH_FILE:      return "NO_SUCH_FILE";
+	case SSH_FX_PERMISSION_DENIED: return "PERMISSION_DENIED";
+	case SSH_FX_FAILURE:           return "FAILURE";
+	case SSH_FX_BAD_MESSAGE:       return "BAD_MESSAGE";
+	case SSH_FX_NO_CONNECTION:     return "NO_CONNECTION";
+	case SSH_FX_CONNECTION_LOST:   return "CONNECTION_LOST";
+	case SSH_FX_OP_UNSUPPORTED:    return "OP_UNSUPPORTED";
+	default:                       return "UNKNOWN";
+	}
+}
+
+static int sftp_status_is_connection_loss(uint32_t error)
+{
+	return error == SSH_FX_NO_CONNECTION || error == SSH_FX_CONNECTION_LOST;
+}
+
+static uint64_t sshfs_now_ms(void)
+{
+	struct timeval now;
+	gettimeofday(&now, NULL);
+	return (uint64_t) now.tv_sec * 1000 + now.tv_usec / 1000;
+}
+
+static int sftp_errno_is_connection_loss(int err)
+{
+	return err == -ENOTCONN || err == -ECONNABORTED;
+}
+
+static int sftp_request_type_is_retryable(uint8_t type)
+{
+	switch (type) {
+	case SSH_FXP_STAT:
+	case SSH_FXP_LSTAT:
+	case SSH_FXP_FSTAT:
+	case SSH_FXP_READDIR:
+	case SSH_FXP_READLINK:
+	case SSH_FXP_OPENDIR:
+	case SSH_FXP_REALPATH:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+static void conn_mark_fast_retry_window(struct conn *conn)
+{
+	if (conn)
+		conn->reconnect_fast_retry_until_ms = sshfs_now_ms() + 10000;
 }
 
 static void sftp_detect_uid(struct conn *conn)
@@ -1959,9 +2037,28 @@ static int start_processing_thread(struct conn *conn)
 		return 0;
 
 	if (conn->rfd == -1) {
+		if (sshfs.reconnect && conn->reconnect_next_try_ms) {
+			uint64_t now_ms = sshfs_now_ms();
+			if (now_ms < conn->reconnect_next_try_ms)
+				return -EAGAIN;
+		}
+
 		err = connect_remote(conn);
-		if (err)
+		if (err) {
+			if (sshfs.reconnect) {
+				unsigned delay_ms = 100U << (conn->reconnect_failures > 5 ? 5 : conn->reconnect_failures);
+				if (delay_ms > 5000U)
+					delay_ms = 5000U;
+				conn->reconnect_failures++;
+				conn->reconnect_next_try_ms = sshfs_now_ms() + delay_ms;
+				fprintf(stderr,
+					"sshfs: reconnect attempt failed, backing off for %u ms (attempt %u)\n",
+					delay_ms, conn->reconnect_failures);
+			}
 			return -EIO;
+		}
+		conn->reconnect_failures = 0;
+		conn->reconnect_next_try_ms = 0;
 	}
 
 	if (sshfs.detect_uid) {
@@ -2014,11 +2111,19 @@ static int sftp_request_wait(struct request *req, uint8_t type,
 	int err;
 
 	if (req->error) {
+		fprintf(stderr, "sshfs: request %u for %s failed before reply: %d\n",
+			req->id, type_name(type), req->error);
+		if (sftp_errno_is_connection_loss(req->error))
+			conn_mark_fast_retry_window(req->conn);
 		err = req->error;
 		goto out;
 	}
 	while (sem_wait(&req->ready));
 	if (req->error) {
+		fprintf(stderr, "sshfs: request %u for %s failed while waiting: %d\n",
+			req->id, type_name(type), req->error);
+		if (sftp_errno_is_connection_loss(req->error))
+			conn_mark_fast_retry_window(req->conn);
 		err = req->error;
 		goto out;
 	}
@@ -2032,6 +2137,14 @@ static int sftp_request_wait(struct request *req, uint8_t type,
 		uint32_t serr;
 		if (buf_get_uint32(&req->reply, &serr) == -1)
 			goto out;
+
+		if (sftp_status_is_connection_loss(serr)) {
+			fprintf(stderr,
+				"sshfs: sftp %s failed with %s (%u), connver=%u, req=%u\n",
+				type_name(type), sftp_status_name(serr), serr,
+				req->conn ? req->conn->connver : 0, req->id);
+			conn_mark_fast_retry_window(req->conn);
+		}
 
 		switch (serr) {
 		case SSH_FX_OK:
@@ -2149,7 +2262,32 @@ static int sftp_request_iov(struct conn *conn, uint8_t type, struct iovec *iov,
 	if (expect_type == 0)
 		return err;
 
-	return sftp_request_wait(req, type, expect_type, outbuf);
+	err = sftp_request_wait(req, type, expect_type, outbuf);
+	if (sshfs.reconnect && sftp_errno_is_connection_loss(err) &&
+	    sftp_request_type_is_retryable(type)) {
+		unsigned retries = 0;
+		unsigned max_retries = 1;
+		uint64_t now_ms = sshfs_now_ms();
+
+		if (conn->reconnect_fast_retry_until_ms &&
+		    now_ms < conn->reconnect_fast_retry_until_ms)
+			max_retries = 3;
+
+		while (retries < max_retries &&
+		       sftp_errno_is_connection_loss(err)) {
+			retries++;
+			fprintf(stderr,
+				"sshfs: retrying %s after connection loss (%u/%u)\n",
+				type_name(type), retries, max_retries);
+			if (retries > 1)
+				usleep(200 * 1000);
+			err = sftp_request_send(conn, type, iov, count, NULL, NULL,
+					expect_type, NULL, &req);
+			if (!err)
+				err = sftp_request_wait(req, type, expect_type, outbuf);
+		}
+	}
+	return err;
 }
 
 static int sftp_request(struct conn *conn, uint8_t type, const struct buffer *buf,
@@ -2337,10 +2475,18 @@ static int sftp_readdir_async(struct conn *conn, struct buffer *handle,
 {
 	int err = 0;
 	int outstanding = 0;
-	int max = READDIR_START;
+	int max = (int) sshfs.readdir_start;
+	int max_reqs = (int) sshfs.readdir_max;
 	GList *list = NULL;
 
 	int done = 0;
+
+	if (max_reqs < READDIR_START)
+		max_reqs = READDIR_START;
+	if (max < READDIR_START)
+		max = READDIR_START;
+	if (max > max_reqs)
+		max = max_reqs;
 
 	while (!done || outstanding) {
 		struct request *req;
@@ -2396,8 +2542,19 @@ static int sftp_readdir_async(struct conn *conn, struct buffer *handle,
 				buf_free(&name);
 
 				/* increase number of outstanding requests */
-				if (max < READDIR_MAX)
-					max++;
+				if (max < max_reqs) {
+					if (sshfs.readdir_ramp_mode == 1) {
+						if (max <= max_reqs / 2)
+							max *= 2;
+						else
+							max = max_reqs;
+					} else if (sshfs.readdir_ramp_mode == 0) {
+						if (max_reqs - max <= (int) sshfs.readdir_ramp_step)
+							max = max_reqs;
+						else
+							max += (int) sshfs.readdir_ramp_step;
+					}
+				}
 
 				if (err)
 					done = 1;
@@ -2593,7 +2750,7 @@ static int sshfs_mkdir(const char *path, mode_t mode)
 	err = sftp_request(get_conn(NULL, NULL), SSH_FXP_MKDIR, &buf, SSH_FXP_STATUS, NULL);
 	buf_free(&buf);
 
-	if (err == -EPERM) {
+	if (err == -EPERM || err == -EACCES) {
 		if (sshfs.op->access(path, R_OK) == 0) {
 			return -EEXIST;
 		}
@@ -3877,6 +4034,10 @@ static void usage(const char *progname)
 "    -o sshfs_sync          synchronous writes\n"
 "    -o no_readahead        synchronous reads (no speculative readahead)\n"
 "    -o sync_readdir        synchronous readdir\n"
+"    -o readdir_start=N     initial asynchronous readdir requests (default: 2)\n"
+"    -o readdir_max=N       cap asynchronous readdir requests (default: 128)\n"
+"    -o readdir_ramp=MODE   growth mode for readdir requests {linear,doubling,fixed}\n"
+"    -o readdir_ramp_step=N growth step when readdir_ramp=linear (default: 1)\n"
 "    -d, --debug            print some debugging information (implies -f)\n"
 "    -o dir_cache=BOOL      enable caching of directory contents (names,\n"
 "                           attributes, symlink targets) {yes,no} (default: yes)\n"
@@ -3944,6 +4105,20 @@ static int is_ssh_opt(const char *arg)
 	return 0;
 }
 
+
+static int valid_readdir_ramp(const char *arg)
+{
+	static const char prefix[] = "readdir_ramp=";
+	const size_t prefix_len = sizeof(prefix) - 1;
+
+	if (strncmp(arg, prefix, prefix_len) != 0)
+		return 1;
+	arg += prefix_len;
+	return strcmp(arg, "linear") == 0 ||
+	       strcmp(arg, "doubling") == 0 ||
+	       strcmp(arg, "fixed") == 0;
+}
+
 static int sshfs_opt_proc(void *data, const char *arg, int key,
                           struct fuse_args *outargs)
 {
@@ -3952,6 +4127,11 @@ static int sshfs_opt_proc(void *data, const char *arg, int key,
 
 	switch (key) {
 	case FUSE_OPT_KEY_OPT:
+		if (!valid_readdir_ramp(arg)) {
+			fprintf(stderr,
+				"invalid value for readdir_ramp (expected linear, doubling, or fixed)\n");
+			return -1;
+		}
 		if (is_ssh_opt(arg)) {
 			tmp = g_strdup_printf("-o%s", arg);
 			ssh_add_arg(tmp);
@@ -3973,9 +4153,21 @@ static int sshfs_opt_proc(void *data, const char *arg, int key,
 			 * Furthermore the mountpoint must NOT exist prior to mounting.
 			 * So we cannot use realpath(3).
 			 */
+			if ('\0' == arg[0] || ('*' == arg[0] && '\0' == arg[1]))
+				sshfs.mountpoint = strdup(arg);
+			else
 			if ((('A' <= arg[0] && arg[0] <= 'Z') || ('a' <= arg[0] && arg[0] <= 'z'))
 				&& ':' == arg[1] && '\0' == arg[2]) {
 				/* drive: make a copy */
+				sshfs.mountpoint = strdup(arg);
+			} else
+			if ('\\' == arg[0] && '\\' == arg[1] &&
+			    ('.' == arg[2] || '?' == arg[2]) &&
+			    '\\' == arg[3] && (
+					('A' <= arg[4] && arg[4] <= 'Z') ||
+					('a' <= arg[4] && arg[4] <= 'z')
+				) &&
+				':' == arg[5] && '\0' == arg[6]) {
 				sshfs.mountpoint = strdup(arg);
 			} else {
 				/* path: split into dirname, basename and check dirname */
@@ -4484,6 +4676,10 @@ int main(int argc, char *argv[])
 	sshfs.ssh_ver = 2;
 	sshfs.progname = argv[0];
 	sshfs.max_conns = 1;
+	sshfs.readdir_start = READDIR_START;
+	sshfs.readdir_max = READDIR_MAX;
+	sshfs.readdir_ramp_step = 1;
+	sshfs.readdir_ramp_mode = 1;
 	sshfs.ptyfd = -1;
 	sshfs.dir_cache = 1;
 	sshfs.contain_symlinks = 1;
@@ -4608,6 +4804,30 @@ int main(int argc, char *argv[])
 		}
 	} else if (sshfs.max_conns <= 0) {
 		fprintf(stderr, "value of max_conns option must be at least 1\n");
+		exit(1);
+	}
+
+	if (sshfs.readdir_max < READDIR_START ||
+	    sshfs.readdir_max > READDIR_MAX_LIMIT) {
+		fprintf(stderr,
+			"value of readdir_max option must be between %d and %d\n",
+			READDIR_START, READDIR_MAX_LIMIT);
+		exit(1);
+	}
+
+	if (sshfs.readdir_start < READDIR_START ||
+	    sshfs.readdir_start > sshfs.readdir_max) {
+		fprintf(stderr,
+			"value of readdir_start option must be between %d and %u\n",
+			READDIR_START, sshfs.readdir_max);
+		exit(1);
+	}
+
+	if (sshfs.readdir_ramp_step == 0 ||
+	    sshfs.readdir_ramp_step > sshfs.readdir_max) {
+		fprintf(stderr,
+			"value of readdir_ramp_step option must be between %d and %u\n",
+			1, sshfs.readdir_max);
 		exit(1);
 	}
 
